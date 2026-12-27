@@ -60,7 +60,7 @@ jobs:
             - Linux (`.deb`, `.AppImage`)
             - macOS (`.dmg` Apple Silicon & Intel)
 
-            Required repository secrets: `TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
+            Public builds are unsigned (no self-signed certificate) to avoid unnecessary antivirus heuristics. If Windows SmartScreen appears, click **More info → Run anyway**.
           releaseDraft: false
           prerelease: false
-          args: ${{ matrix.args }} --config '{"bundle":{"createUpdaterArtifacts":true}}'
+          args: ${{ matrix.args }} --config '{"bundle":{"createUpdaterArtifacts":true,"targets":"all"}}'
