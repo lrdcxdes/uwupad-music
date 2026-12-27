@@ -10,6 +10,9 @@
     "core:default",
     "opener:default",
     "updater:default",
-    "process:default"
+    "process:default",
+    "allow-sync-playback-state",
+    "allow-clear-presence",
+    "allow-update-presence"
   ]
 }

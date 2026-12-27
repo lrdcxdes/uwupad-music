@@ -1,6 +1,6 @@
 [package]
 name = "uwupad-music"
-version = "1.0.2"
+version = "1.0.3"
 description = "UwUpad Music Desktop App"
 authors = ["UwUpad"]
 edition = "2021"

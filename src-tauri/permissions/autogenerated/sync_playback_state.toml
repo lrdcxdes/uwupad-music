@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-sync-playback-state"
+description = "Enables the sync_playback_state command without any pre-configured scope."
+commands.allow = ["sync_playback_state"]
+
+[[permission]]
+identifier = "deny-sync-playback-state"
+description = "Denies the sync_playback_state command without any pre-configured scope."
+commands.deny = ["sync_playback_state"]
