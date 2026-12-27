@@ -142,11 +142,17 @@
       'UwUpad Music';
 
     const artworkUrl = pickArtworkUrl(meta);
-    const trackUrl =
+    let trackUrl = MUSIC_HOME;
+    const audioSrc = (audio && (audio.currentSrc || audio.src)) || '';
+    const cdnMatch = audioSrc.match(/cdn\.uwupad\.me\/(\d+)\./i);
+    if (cdnMatch && cdnMatch[1]) {
+      trackUrl = `https://uwupad.me/music/track/${cdnMatch[1]}`;
+    } else if (
       window.location.href.startsWith('https://uwupad.me/music') ||
       window.location.href.startsWith('https://www.uwupad.me/music')
-        ? window.location.href
-        : MUSIC_HOME;
+    ) {
+      trackUrl = window.location.href;
+    }
 
     const playbackRate =
       audio && Number.isFinite(audio.playbackRate) && audio.playbackRate > 0 ? audio.playbackRate : 1.0;

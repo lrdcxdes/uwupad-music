@@ -3,7 +3,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use discord_rich_presence::activity::{
-    Activity, ActivityType, Assets, Button, StatusDisplayType, Timestamps,
+    Activity, ActivityType, Assets, StatusDisplayType, Timestamps,
 };
 use discord_rich_presence::{DiscordIpc, DiscordIpcClient};
 use serde::Deserialize;
@@ -136,23 +136,21 @@ fn build_activity<'a>(
     details: &'a str,
     state_text: &'a str,
     large_image: &'a str,
-    button_url: &'a str,
+    track_url: &'a str,
     is_playing: bool,
     timestamps: Option<(i64, i64)>,
 ) -> Activity<'a> {
     let assets = Assets::new()
         .large_image(large_image)
-        .large_text("UwUpad Music")
-        .small_image(DEFAULT_ASSET_KEY)
-        .small_text("UwUpad Music");
+        .large_url(track_url);
 
     let mut activity = Activity::new()
         .activity_type(ActivityType::Listening)
         .status_display_type(StatusDisplayType::Name)
         .details(details)
+        .details_url(track_url)
         .state(state_text)
-        .assets(assets)
-        .buttons(vec![Button::new("Listen on UwUpad", button_url)]);
+        .assets(assets);
 
     if is_playing {
         if let Some((start, end)) = timestamps {
