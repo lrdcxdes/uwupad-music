@@ -2,6 +2,8 @@ mod discord_rpc;
 mod nav;
 mod updater;
 
+use std::sync::{Arc, OnceLock};
+
 use discord_rpc::{DiscordRpcManager, PlaybackState};
 use nav::{classify_url, NavDecision, MUSIC_HOME_URL};
 use tauri::menu::{Menu, MenuItem};
@@ -95,7 +97,18 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let rpc_manager = DiscordRpcManager::spawn();
+    let app_handle_slot: Arc<OnceLock<AppHandle>> = Arc::new(OnceLock::new());
+    let join_slot = Arc::clone(&app_handle_slot);
+    let rpc_manager = DiscordRpcManager::spawn(Arc::new(move |url_str| {
+        if let Some(handle) = join_slot.get() {
+            focus_main_window(handle);
+            if let Some(win) = handle.get_webview_window(MAIN_WINDOW_LABEL) {
+                if let Ok(target) = Url::parse(&url_str) {
+                    let _ = win.navigate(target);
+                }
+            }
+        }
+    }));
 
     tauri::Builder::default()
         .manage(rpc_manager)
@@ -110,7 +123,8 @@ pub fn run() {
             clear_presence,
             update_presence,
         ])
-        .setup(|app| {
+        .setup(move |app| {
+            let _ = app_handle_slot.set(app.handle().clone());
             let app_handle_nav = app.handle().clone();
             let app_handle_new = app.handle().clone();
 

@@ -1,12 +1,14 @@
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use discord_rich_presence::activity::{
-    Activity, ActivityType, Assets, StatusDisplayType, Timestamps,
+    Activity, ActivityType, Assets, Party, Secrets, StatusDisplayType, Timestamps,
 };
 use discord_rich_presence::{DiscordIpc, DiscordIpcClient};
 use serde::Deserialize;
+use serde_json::{json, Value};
 
 use crate::nav::MUSIC_HOME_URL;
 
@@ -42,17 +44,19 @@ enum RpcCommand {
     Shutdown,
 }
 
+pub type JoinCallback = Arc<dyn Fn(String) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct DiscordRpcManager {
     tx: Sender<RpcCommand>,
 }
 
 impl DiscordRpcManager {
-    pub fn spawn() -> Self {
+    pub fn spawn(on_join: JoinCallback) -> Self {
         let (tx, rx) = mpsc::channel();
         thread::Builder::new()
             .name("uwupad-discord-rpc".into())
-            .spawn(move || run_rpc_loop(rx))
+            .spawn(move || run_rpc_loop(rx, on_join))
             .expect("failed to spawn Discord RPC thread");
         Self { tx }
     }
@@ -132,11 +136,74 @@ fn is_placeholder_state(state: &PlaybackState) -> bool {
     t.is_empty() || t == "select a track" || t == "выберите трек"
 }
 
+/// Extracts a numeric track ID from URLs like `https://uwupad.me/music/track/12345`.
+pub fn extract_track_id(track_url: &str) -> Option<&str> {
+    let trimmed = track_url.split(&['?', '#'][..]).next().unwrap_or(track_url);
+    let rest = trimmed
+        .strip_prefix("https://uwupad.me/music/track/")
+        .or_else(|| trimmed.strip_prefix("https://www.uwupad.me/music/track/"))?;
+    let id = rest.trim_end_matches('/');
+    if !id.is_empty() && id.len() <= 20 && id.bytes().all(|b| b.is_ascii_digit()) {
+        Some(id)
+    } else {
+        None
+    }
+}
+
+pub fn build_join_secret(track_url: &str) -> String {
+    match extract_track_id(track_url) {
+        Some(id) => format!("track:{id}"),
+        None => "music".to_string(),
+    }
+}
+
+pub fn resolve_join_url(secret: &str) -> String {
+    if let Some(id) = secret.strip_prefix("track:") {
+        if !id.is_empty() && id.len() <= 20 && id.bytes().all(|b| b.is_ascii_digit()) {
+            return format!("https://uwupad.me/music/track/{id}");
+        }
+    }
+    MUSIC_HOME_URL.to_string()
+}
+
+fn handle_ipc_event(resp: &Value, on_join: &JoinCallback) {
+    if resp.get("evt").and_then(|v| v.as_str()) == Some("ACTIVITY_JOIN") {
+        if let Some(secret) = resp
+            .get("data")
+            .and_then(|d| d.get("secret"))
+            .and_then(|s| s.as_str())
+        {
+            on_join(resolve_join_url(secret));
+        }
+    }
+}
+
+fn subscribe_activity_join(client: &mut DiscordIpcClient) -> Result<(), String> {
+    client
+        .send(
+            json!({
+                "cmd": "SUBSCRIBE",
+                "evt": "ACTIVITY_JOIN",
+                "nonce": "sub-activity-join"
+            }),
+            1,
+        )
+        .map_err(|e| format!("subscribe ACTIVITY_JOIN failed: {e}"))?;
+    if let Ok((_op, resp)) = client.recv() {
+        if resp.get("evt").and_then(|v| v.as_str()) == Some("ERROR") {
+            eprintln!("[discord-rpc] SUBSCRIBE ACTIVITY_JOIN ERROR: {resp}");
+        }
+    }
+    Ok(())
+}
+
 fn build_activity<'a>(
     details: &'a str,
     state_text: &'a str,
     large_image: &'a str,
     track_url: &'a str,
+    party_id: &'a str,
+    join_secret: &'a str,
     is_playing: bool,
     timestamps: Option<(i64, i64)>,
 ) -> Activity<'a> {
@@ -150,7 +217,9 @@ fn build_activity<'a>(
         .details(details)
         .details_url(track_url)
         .state(state_text)
-        .assets(assets);
+        .assets(assets)
+        .party(Party::new().id(party_id).size([1, 16]))
+        .secrets(Secrets::new().join(join_secret));
 
     if is_playing {
         if let Some((start, end)) = timestamps {
@@ -160,7 +229,11 @@ fn build_activity<'a>(
     activity
 }
 
-fn send_activity(client: &mut DiscordIpcClient, state: &PlaybackState) -> Result<(), String> {
+fn send_activity(
+    client: &mut DiscordIpcClient,
+    state: &PlaybackState,
+    on_join: &JoinCallback,
+) -> Result<(), String> {
     if is_placeholder_state(state) {
         return Ok(());
     }
@@ -174,7 +247,9 @@ fn send_activity(client: &mut DiscordIpcClient, state: &PlaybackState) -> Result
     };
 
     let large_image = safe_https_url(state.artwork_url.as_deref()).unwrap_or(DEFAULT_ASSET_KEY);
-    let button_url = safe_https_url(state.track_url.as_deref()).unwrap_or(MUSIC_HOME_URL);
+    let track_url = safe_https_url(state.track_url.as_deref()).unwrap_or(MUSIC_HOME_URL);
+    let join_secret = build_join_secret(track_url);
+    let party_id = format!("uwupad-{join_secret}");
     let timestamps = if state.is_playing {
         compute_timestamps(
             now_unix_ms(),
@@ -190,7 +265,9 @@ fn send_activity(client: &mut DiscordIpcClient, state: &PlaybackState) -> Result
         &details,
         &state_text,
         large_image,
-        button_url,
+        track_url,
+        &party_id,
+        &join_secret,
         state.is_playing,
         timestamps,
     );
@@ -200,6 +277,7 @@ fn send_activity(client: &mut DiscordIpcClient, state: &PlaybackState) -> Result
         .map_err(|e| format!("set_activity failed: {e}"))?;
 
     if let Ok((_op, resp)) = client.recv() {
+        handle_ipc_event(&resp, on_join);
         let is_err = resp.get("evt").and_then(|v| v.as_str()) == Some("ERROR");
         if is_err {
             eprintln!("[discord-rpc] ERROR response: {resp}");
@@ -208,14 +286,18 @@ fn send_activity(client: &mut DiscordIpcClient, state: &PlaybackState) -> Result
                     &details,
                     &state_text,
                     DEFAULT_ASSET_KEY,
-                    button_url,
+                    track_url,
+                    &party_id,
+                    &join_secret,
                     state.is_playing,
                     timestamps,
                 );
                 client
                     .set_activity(fallback)
                     .map_err(|e| format!("fallback set_activity failed: {e}"))?;
-                let _ = client.recv();
+                if let Ok((_op, fb_resp)) = client.recv() {
+                    handle_ipc_event(&fb_resp, on_join);
+                }
             }
         }
     }
@@ -223,14 +305,18 @@ fn send_activity(client: &mut DiscordIpcClient, state: &PlaybackState) -> Result
     Ok(())
 }
 
-fn try_connect(latest_state: Option<&PlaybackState>) -> Option<DiscordIpcClient> {
+fn try_connect(
+    latest_state: Option<&PlaybackState>,
+    on_join: &JoinCallback,
+) -> Option<DiscordIpcClient> {
     let mut next = DiscordIpcClient::new(DISCORD_APP_ID);
     if let Err(err) = next.connect() {
         eprintln!("[discord-rpc] connect failed: {err}");
         return None;
     }
+    let _ = subscribe_activity_join(&mut next);
     if let Some(s) = latest_state {
-        if send_activity(&mut next, s).is_err() {
+        if send_activity(&mut next, s, on_join).is_err() {
             let _ = next.close();
             return None;
         }
@@ -238,8 +324,8 @@ fn try_connect(latest_state: Option<&PlaybackState>) -> Option<DiscordIpcClient>
     Some(next)
 }
 
-fn run_rpc_loop(rx: mpsc::Receiver<RpcCommand>) {
-    let mut client: Option<DiscordIpcClient> = try_connect(None);
+fn run_rpc_loop(rx: mpsc::Receiver<RpcCommand>, on_join: JoinCallback) {
+    let mut client: Option<DiscordIpcClient> = try_connect(None, &on_join);
     let mut last_connect_attempt = Instant::now();
     let mut latest_state: Option<PlaybackState> = None;
     let mut paused_since: Option<Instant> = None;
@@ -273,7 +359,7 @@ fn run_rpc_loop(rx: mpsc::Receiver<RpcCommand>) {
 
                 if let Some(ref mut c) = client {
                     if let Some(ref s) = latest_state {
-                        if send_activity(c, s).is_err() {
+                        if send_activity(c, s, &on_join).is_err() {
                             let _ = c.close();
                             client = None;
                         }
@@ -303,7 +389,7 @@ fn run_rpc_loop(rx: mpsc::Receiver<RpcCommand>) {
             && last_connect_attempt.elapsed() >= Duration::from_secs(RECONNECT_INTERVAL_SECS)
         {
             last_connect_attempt = Instant::now();
-            client = try_connect(latest_state.as_ref());
+            client = try_connect(latest_state.as_ref(), &on_join);
         }
     }
 }
@@ -356,10 +442,53 @@ mod tests {
     }
 
     #[test]
+    fn join_secret_roundtrip() {
+        assert_eq!(
+            extract_track_id("https://uwupad.me/music/track/12345"),
+            Some("12345")
+        );
+        assert_eq!(
+            extract_track_id("https://www.uwupad.me/music/track/98765/?ref=dc"),
+            Some("98765")
+        );
+        assert_eq!(extract_track_id("https://uwupad.me/music"), None);
+        assert_eq!(
+            extract_track_id("https://uwupad.me/music/track/notanid"),
+            None
+        );
+        assert_eq!(
+            build_join_secret("https://uwupad.me/music/track/42"),
+            "track:42"
+        );
+        assert_eq!(build_join_secret("https://uwupad.me/music"), "music");
+        assert_eq!(
+            resolve_join_url("track:42"),
+            "https://uwupad.me/music/track/42"
+        );
+        assert_eq!(resolve_join_url("track:bad!"), MUSIC_HOME_URL);
+        assert_eq!(resolve_join_url("music"), MUSIC_HOME_URL);
+    }
+
+    #[test]
     #[ignore]
     fn live_discord_rpc_smoke() {
         let mut client = DiscordIpcClient::new(DISCORD_APP_ID);
-        client.connect().expect("failed to connect to local Discord IPC");
+        client
+            .connect()
+            .expect("failed to connect to local Discord IPC");
+
+        client
+            .send(
+                json!({
+                    "cmd": "SUBSCRIBE",
+                    "evt": "ACTIVITY_JOIN",
+                    "nonce": "sub-activity-join"
+                }),
+                1,
+            )
+            .expect("failed to send SUBSCRIBE ACTIVITY_JOIN");
+        let (sub_op, sub_resp) = client.recv().expect("failed to recv SUBSCRIBE response");
+        println!("LIVE SUB RESP (op={sub_op}): {sub_resp}");
 
         let now_ms = now_unix_ms();
         let timestamps = compute_timestamps(now_ms, 16.0, 155.0, 1.0);
@@ -367,7 +496,9 @@ mod tests {
             "Smoke Test Track",
             "UwUpad Test Artist",
             DEFAULT_ASSET_KEY,
-            MUSIC_HOME_URL,
+            "https://uwupad.me/music/track/12345",
+            "uwupad-track:12345",
+            "track:12345",
             true,
             timestamps,
         );
